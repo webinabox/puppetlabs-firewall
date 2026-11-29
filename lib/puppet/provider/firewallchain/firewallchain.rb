@@ -56,7 +56,8 @@ class Puppet::Provider::Firewallchain::Firewallchain
         # catalog, so the command output is cached for the duration of the run
         # and dropped whenever this module changes a rule or chain.
         command = [$list_command[protocol], '-t', table_name].join(' ')
-        cmd_output = PuppetX::Firewall::Cache.fetch(command) do
+        # A failed dump (non-zero or no exit status) is returned but not cached, so the next read retries it
+        cmd_output = PuppetX::Firewall::Cache.fetch(command, cache_if: ->(output) { output.exitstatus == 0 }) do
           Puppet::Provider.execute(command, failonfail: false)
         end
         cmd_output.scan($chain_regex).each do |chain|
@@ -109,12 +110,16 @@ class Puppet::Provider::Firewallchain::Firewallchain
   def create(context, name, should)
     context.notice("Creating Chain '#{name}' with #{should.inspect}")
     # If a built-in chain is not present we assume that corresponding table has not been interacted with
-    if $built_in_regex.match(should[:chain])
-      Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $table_list_command].join(' '))
-    else
-      Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $chain_create_command, should[:chain]].join(' '))
+    begin
+      if $built_in_regex.match(should[:chain])
+        Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $table_list_command].join(' '))
+      else
+        Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $chain_create_command, should[:chain]].join(' '))
+      end
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
     end
-    PuppetX::Firewall::Cache.invalidate
     PuppetX::Firewall::Utility.persist_iptables(context, name, should[:protocol])
   end
 
@@ -124,25 +129,33 @@ class Puppet::Provider::Firewallchain::Firewallchain
               ($built_in_regex.match(should[:chain]) && is[:policy] == should[:policy])
 
     context.notice("Updating Chain '#{name}' with #{should.inspect}")
-    Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $chain_policy_command, should[:chain], should[:policy].upcase].join(' '))
-    PuppetX::Firewall::Cache.invalidate
+    begin
+      Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $chain_policy_command, should[:chain], should[:policy].upcase].join(' '))
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
+    end
     PuppetX::Firewall::Utility.persist_iptables(context, name, should[:protocol])
   end
 
   def delete(context, name, is)
-    # Before we can delete a chain we must first flush it of any active rules
-    context.notice("Flushing Chain '#{name}'")
-    Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_flush_command, is[:chain]].join(' '))
+    begin
+      # Before we can delete a chain we must first flush it of any active rules
+      context.notice("Flushing Chain '#{name}'")
+      Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_flush_command, is[:chain]].join(' '))
 
-    # For Inbuilt chains we cannot delete them and so instead simply ensure they are reverted to the default policy
-    if $built_in_regex.match(is[:chain])
-      context.notice("Reverting Internal Chain '#{name}' to its default")
-      Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_policy_command, is[:chain], 'ACCEPT'].join(' '))
-    else
-      context.notice("Deleting Chain '#{name}'")
-      Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_delete_command, is[:chain]].join(' '))
+      # For Inbuilt chains we cannot delete them and so instead simply ensure they are reverted to the default policy
+      if $built_in_regex.match(is[:chain])
+        context.notice("Reverting Internal Chain '#{name}' to its default")
+        Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_policy_command, is[:chain], 'ACCEPT'].join(' '))
+      else
+        context.notice("Deleting Chain '#{name}'")
+        Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], $chain_delete_command, is[:chain]].join(' '))
+      end
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
     end
-    PuppetX::Firewall::Cache.invalidate
     PuppetX::Firewall::Utility.persist_iptables(context, name, is[:protocol])
   end
 

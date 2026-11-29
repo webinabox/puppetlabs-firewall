@@ -298,19 +298,37 @@ class Puppet::Provider::Firewall::Firewall
 
   def create(context, name, should)
     context.notice("Creating Rule '#{name}' with #{should.inspect}")
-    position = Puppet::Provider::Firewall::Firewall.insert_order(context, name, should[:chain], should[:table], should[:protocol])
-    arguments = Puppet::Provider::Firewall::Firewall.hash_to_rule(context, name, should)
-    Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $rule_create_command, should[:chain], position, arguments].join(' '))
+    # Work out the position from a fresh dump, as something outside this module may
+    # have changed the chain since the cached one was taken
     PuppetX::Firewall::Cache.invalidate
+    position = Puppet::Provider::Firewall::Firewall.insert_order(context, name, should[:chain], should[:table], should[:protocol])
+    # Write nothing unless the fresh rules still match the state Puppet acted on
+    Puppet::Provider::Firewall::Firewall.verify_write_target(context, name, should, 'create')
+    arguments = Puppet::Provider::Firewall::Firewall.hash_to_rule(context, name, should)
+    begin
+      Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $rule_create_command, should[:chain], position, arguments].join(' '))
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
+    end
     PuppetX::Firewall::Utility.persist_iptables(context, name, should[:protocol])
   end
 
   def update(context, name, should)
     context.notice("Updating Rule '#{name}' with #{should.inspect}")
-    position = Puppet::Provider::Firewall::Firewall.insert_order(context, name, should[:chain], should[:table], should[:protocol])
-    arguments = Puppet::Provider::Firewall::Firewall.hash_to_rule(context, name, should)
-    Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $rule_update_command, should[:chain], position, arguments].join(' '))
+    # Work out the position from a fresh dump, as something outside this module may
+    # have changed the chain since the cached one was taken
     PuppetX::Firewall::Cache.invalidate
+    position = Puppet::Provider::Firewall::Firewall.insert_order(context, name, should[:chain], should[:table], should[:protocol])
+    # Write nothing unless the fresh rules still match the state Puppet acted on
+    Puppet::Provider::Firewall::Firewall.verify_write_target(context, name, should, 'update')
+    arguments = Puppet::Provider::Firewall::Firewall.hash_to_rule(context, name, should)
+    begin
+      Puppet::Provider.execute([$base_command[should[:protocol]], should[:table], $rule_update_command, should[:chain], position, arguments].join(' '))
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
+    end
     PuppetX::Firewall::Utility.persist_iptables(context, name, should[:protocol])
   end
 
@@ -319,8 +337,12 @@ class Puppet::Provider::Firewall::Firewall
     # When deleting we use the retrieved iptables-save append command as a base
     # We do this to ensure accuracy when removing non-standard (i.e. uncommented) rules via the firewallchain purge function
     arguments = is[:line].gsub(%r{^-A}, $rule_delete_command)
-    Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], arguments].join(' '))
-    PuppetX::Firewall::Cache.invalidate
+    begin
+      Puppet::Provider.execute([$base_command[is[:protocol]], is[:table], arguments].join(' '))
+    ensure
+      # Clear the cache even if the command failed part-way through
+      PuppetX::Firewall::Cache.invalidate
+    end
     PuppetX::Firewall::Utility.persist_iptables(context, name, is[:protocol])
   end
 
@@ -478,11 +500,10 @@ class Puppet::Provider::Firewall::Firewall
     rules = PuppetX::Firewall::Cache.fetch([:parsed_rules, basic, protocols]) do
       parse_rules(context, basic, protocols)
     end
-    # Return copies (including copies of array values, which insync? compares
-    # and future code may sort or negate in place) so that callers cannot
-    # alter the cached entries. This matches the previous behaviour, where
-    # every call produced freshly parsed hashes.
-    rules.map { |rule| rule.transform_values { |value| value.is_a?(Array) ? value.dup : value } }
+    # Return deep copies so that callers cannot alter the cached entries,
+    # including the strings and arrays inside them. This matches the previous
+    # behaviour, where every call produced freshly parsed hashes.
+    Marshal.load(Marshal.dump(rules))
   end
 
   # Retrieve and parse the current ruleset for the given protocols
@@ -1067,6 +1088,38 @@ class Puppet::Provider::Firewall::Firewall
       end
     end
     arguments
+  end
+
+  # Raise before anything is written unless the current rules, read and named
+  # as `get` reads them, fit the write: no duplicate names anywhere, and for a
+  # create no rule called `name`, or for an update exactly one, in the chain,
+  # table and protocol family being written
+  # @api private
+  def self.verify_write_target(context, name, should, action)
+    rules = Puppet::Provider::Firewall::Firewall.get_rules(context, false)
+    reason = begin
+      Puppet::Provider::Firewall::Firewall.validate_get(context, rules)
+      nil
+    rescue ArgumentError
+      'the current rules contain duplicate names'
+    end
+    matches = rules.select { |rule| rule[:name] == name }
+    reason ||= if action == 'create'
+                 'a rule with this name already exists' unless matches.empty?
+               elsif matches.empty?
+                 'the rule no longer exists'
+               else
+                 found = matches.first
+                 family = { 'iptables' => 'IPv4', 'ip6tables' => 'IPv6' }
+                 found_family = family.fetch(found[:protocol], found[:protocol])
+                 should_family = family.fetch(should[:protocol], should[:protocol])
+                 same_target = found_family == should_family && found[:table] == should[:table] && found[:chain] == should[:chain]
+                 "the rule is now in #{found_family} #{found[:table]}/#{found[:chain]}, " \
+                 "not #{should_family} #{should[:table]}/#{should[:chain]} where it would be written" unless same_target
+               end
+    return if reason.nil?
+
+    raise Puppet::Error, "Refusing to #{action} rule '#{name}': #{reason}. No write was attempted for this rule."
   end
 
   # Find the correct position for our new rule in its chain
